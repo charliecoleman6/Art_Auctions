@@ -1,6 +1,10 @@
 ---
 title: "Data Cleaning + EDA"
 format: pdf
+execute:
+  message: false
+  warning: false
+---
 ---
 
 
@@ -11,8 +15,8 @@ This dataset has been filtered to only include auctions from 2006 and later. The
 library(dplyr)
 library(readr)
 auctions <- read.csv("df_for_ml_improved_up_to_2012.csv")
-#transactions <- read.csv("transactions.csv") #charlie path
-transactions <- read.csv("/Users/tiernancolby/Downloads/transactions.csv") # Tiernan path
+transactions <- read.csv("transactions.csv") #charlie path
+#transactions <- read.csv("/Users/tiernancolby/Downloads/transactions.csv") # Tiernan path
 
 auctions <- auctions |>
     left_join(transactions, by = "case_id") |>
