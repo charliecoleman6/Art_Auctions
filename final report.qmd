@@ -1,0 +1,812 @@
+---
+title: "What Predicts the Auction Price of Contemporary Art?"
+subtitle: "Math 158 Final Project"
+author: "Tiernan Colby and Charlie Coleman"
+date: "2026-12-10"
+date-format: long
+format:
+  pdf:
+    toc: false
+    number-sections: true
+    fig-width: 6
+    fig-height: 3.2
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+```{r}
+#| label: setup
+# ---- Packages ------------------------------------------------------------------------------
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(glmnet)    # lasso (LMR Sec. 11.4)
+  library(ranger)    # random forest (ELM Ch. 16)
+  library(knitr)
+})
+# MASS is called with ::, so it does not mask dplyr::select()
+
+# ---- Settings (every analysis choice lives here) -------------------------------------------
+SEED           <- 47
+MAX_SIDE_IN    <- 300   # a side longer than this is treated as a data error
+MIN_LEVEL_N    <- 30    # factor levels with fewer rows are merged into "Other"
+FORECAST_SHARE <- 0.05  # most recent 5% of sales are held out for forecasting
+TRAIN_SHARE    <- 0.75  # of the remaining sales: 75% train, 25% validation
+VIF_CUTOFF     <- 10    # drop predictors until every VIF is below this
+ALPHA_ENTER    <- 0.05  # forward selection: add a term only if its F-test p < this
+RMSE_TOL       <- 0.01  # final model: smallest OLS model within 1% of the best validation RMSE
+N_INFLUENTIAL  <- 10    # refit without this many sales with the largest Cook's distances
+
+# ---- Helpers for inline text ---------------------------------------------------------------
+# The abstract quotes results computed at the end of the document, so it is written in the
+# last chunk (abstract_text) and substituted for @@ABSTRACT@@ once knitting is done.
+knitr::knit_hooks$set(document = function(x) {
+  sub("@@ABSTRACT@@", abstract_text, paste(x, collapse = "\n"), fixed = TRUE)
+})
+dollar_short <- scales::label_dollar(scale_cut = scales::cut_short_scale())
+num  <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+rnd  <- function(x, d = 3) format(round(x, d), nsmall = d, big.mark = ",", trim = TRUE)
+pct  <- function(x, d = 1) paste0(format(round(100 * x, d), nsmall = d, trim = TRUE), "%")
+usd  <- function(x) paste0("\\", scales::dollar(x, accuracy = 1))  # escaped for markdown
+pval <- function(p) ifelse(p < 0.001, "< 0.001", paste("=", format(round(p, 3), nsmall = 3)))
+fmt_date <- function(d) sprintf("%s %d, %d", month.name[month(d)], day(d), year(d))
+listing <- function(x) {
+  x <- paste0("`", x, "`")
+  if (length(x) <= 1) return(paste(x, collapse = ""))
+  paste(paste(head(x, -1), collapse = ", "), "and", tail(x, 1))
+}
+is_are <- function(sig, plural = FALSE) trimws(paste(if (plural) "are" else "is", if (sig) "" else "not"))
+metrics <- function(pred, y) {
+  tibble(rmse = sqrt(mean((y - pred)^2)),
+         r2 = 1 - sum((y - pred)^2) / sum((y - mean(y))^2))
+}
+r2 <- function(fit) summary(fit)$r.squared
+term_labels <- function(fit) attr(terms(fit), "term.labels")
+drop_terms <- function(fit, to_drop) {
+  if (length(to_drop) == 0) return(fit)
+  update(fit, as.formula(paste(". ~ . -", paste(to_drop, collapse = " - "))))
+}
+```
+
+```{r}
+#| label: data-clean
+if (!file.exists("joined_auctions_transactions.csv")) {
+  read.csv("df_for_ml_improved_up_to_2012.csv") |>
+    left_join(read.csv("transactions.csv"), by = "case_id") |>
+    filter(year >= 2006) |>
+    write_csv("joined_auctions_transactions.csv")
+}
+
+raw <- read_csv("joined_auctions_transactions.csv",
+                locale = locale(encoding = "latin1"),  # file is not UTF-8
+                name_repair = "minimal",               # keep names like Tier...1
+                guess_max = 30000, show_col_types = FALSE,
+                col_types = cols(Year.of.Birth = col_character()))
+
+unescape_html <- function(x) {
+  str_replace_all(x, c("&#0?39;" = "'", "&#0?34;" = "\"", "&quot;" = "\"",
+                       "&lt;" = "<", "&gt;" = ">", "&amp;" = "&")) |>
+    str_squish()
+}
+
+from_dummies <- function(cols, labels = cols) {
+  m <- as.matrix(raw[cols])
+  m[is.na(m)] <- 0
+  stopifnot(all(rowSums(m) <= 1))
+  factor(if_else(rowSums(m) == 0, "unknown", labels[max.col(m, ties.method = "first")]))
+}
+
+from_prefix <- function(prefix) {
+  cols   <- names(raw)[startsWith(names(raw), prefix)]
+  labels <- str_remove(cols, fixed(prefix)) |>
+    str_replace_all(fixed("."), " ") |>
+    recode(Dutch = "Netherlands", Swiss = "Switzerland", Italia = "Italy")
+  from_dummies(cols, labels)
+}
+
+genre_labels <- c("Painting", "Photograph", "Drawing", "Print", "Sculpture", "Other")
+untitled_rx  <- regex("untitled|sans titre|senza titolo|ohne titel", ignore_case = TRUE)
+multi_rx     <- regex("[\\[(]\\s*\\w+ works[\\])]", ignore_case = TRUE)
+
+auctions_clean <- raw |>
+  mutate(
+    across(c(artist_name, auction_house, nationality), unescape_html),
+    house_tier = from_prefix("Tier..."),
+    sale_country = from_prefix("Country..."),
+    sale_continent = from_prefix("Continent..."),
+    artist_country = from_prefix("Living..."),
+    artist_gender = from_dummies(c("gender_female", "gender_male", "gender_NA"),
+                                 c("female", "male", "unknown")),
+    artist_education = from_dummies(c("edu_domestic", "edu_abroad", "edu_both", "edu_NA"),
+                                    c("domestic", "abroad", "both", "unknown")),
+    artist_degree = from_dummies(c("no_degree", "undergrad", "grad", "degree_NA"),
+                                 c("none", "undergraduate", "graduate", "unknown")),
+    artist_elite_school = from_dummies(c("elite_school", "non_elite_school", "elite_school_NA"),
+                                       c("elite", "non_elite", "unknown")),
+    artist_elite_award = from_dummies(c("elite_award_received", "elite_award_not_received"),
+                                      c("received", "not_received")),
+    sale_date = ymd(eventdate),
+    sale_month = month(sale_date),
+    is_hammer = as.integer(Ham_Prem == "Hammer"),
+    log_price = log(price_usd.x),
+    log_price_real = log(real_price_usd),
+    log_estimate_mid = log(estimate_center_usd),
+    bad_size = replace_na(height.x > MAX_SIDE_IN | width.x > MAX_SIDE_IN, FALSE),
+    across(c(height.x, width.x, size_inchsqr), \(v) replace(v, bad_size, NA)),
+    log_area = log(size_inchsqr),
+    aspect_ratio = height.x / width.x,
+    work_age = if_else(year - year_of_artwork >= 0, year - year_of_artwork, NA),
+    genre = factor(genre_labels[genre], levels = genre_labels),
+    materials = factor(materials),
+    is_untitled = as.integer(str_detect(replace_na(lot_title, ""), untitled_rx)),
+    is_multiple_works = as.integer(str_detect(replace_na(lot_title, ""), multi_rx)),
+    has_provenance = as.integer(!is.na(provenance)),
+    birth_year = as.integer(str_extract(Year.of.Birth, "\\d{4}")),
+    bad_age = str_detect(replace_na(Year.of.Birth, ""), fixed("d.")) |
+              replace_na(abs(year - birth_year - age) > 1, FALSE),
+    artist_age = replace(age, bad_age, NA),
+    artist_has_bio = as.integer(biography == "Y")
+  ) |>
+  select(
+    row_id = case_id, is_train = train,
+    sale_date, sale_year = year, sale_month, auction_house, house_tier,
+    sale_country, sale_continent, is_hammer,
+    price_usd = price_usd.x, price_real_usd = real_price_usd, log_price, log_price_real,
+    estimate_low_usd = estimate_min_usd, estimate_high_usd = estimate_max_usd, log_estimate_mid,
+    genre, materials, height_in = height.x, width_in = width.x, area_sq_in = size_inchsqr,
+    log_area, aspect_ratio, year_made = year_of_artwork, work_age,
+    is_untitled, is_multiple_works, has_provenance,
+    in_main_genre = matched_genre, sold_in_home_country = matched_country,
+    artist = artist_name, artist_nationality = nationality, artist_country, artist_age,
+    artist_gender, artist_education, artist_degree, artist_elite_school,
+    artist_elite_award, artist_has_bio,
+    artist_rank = ranking, solo_shows = solo_show, group_shows = group_show,
+    biennials = fest_biennal, private_collection_buys = private_inst,
+    museum_buys = public_inst,
+    artist_sale_number = artwork_order,
+    mean_price_last5_usd  = price_usd_prev_5_mean,  median_price_last5_usd  = price_usd_prev_5_median,
+    mean_price_last10_usd = price_usd_prev_10_mean, median_price_last10_usd = price_usd_prev_10_median
+  ) |>
+  arrange(sale_date, row_id)
+
+n_raw      <- nrow(raw)
+p_raw      <- ncol(raw)
+n_clean    <- nrow(auctions_clean)
+n_bad_size <- sum(raw$height.x > MAX_SIDE_IN | raw$width.x > MAX_SIDE_IN, na.rm = TRUE)
+sale_period <- range(auctions_clean$sale_date, na.rm = TRUE)
+n_artists  <- n_distinct(auctions_clean$artist)
+sales_per_artist <- count(auctions_clean, artist)$n
+n_houses   <- n_distinct(auctions_clean$auction_house)
+```
+
+# Abstract {.unnumbered}
+
+@@ABSTRACT@@
+
+# Introduction
+
+Auction houses such as Christie's, Sotheby's and Phillips routinely sell contemporary artworks for millions of dollars, yet the factors that set those prices are rarely visible to the public. Lee, Park, Goree and Crandall (2024, *Scientific Reports*) assembled a large dataset of contemporary art auctions and used gradient-boosted trees to show that social signals about the artist predict prices better than visual features of the work. Their models predict well but are hard to interpret. We ask a complementary question with linear models: **which predictors matter most for auction price, and can a simple, interpretable linear regression capture them?**
+
+We test three hypotheses:
+
+1. **The artist matters.** There are too many artists to include the artist as a factor, so we measure the artist's market standing by the prices of their previous sales, and their reputation by rank, exhibitions and acquisitions.
+2. **The auction house matters.** Sales at top-tier houses fetch higher prices than comparable works sold elsewhere.
+3. **The location matters.** The country where the sale takes place affects the price.
+
+# Data description
+
+<!-- TODO: confirm and expand the collection methodology from Lee et al. (2024): where the auction records and the artist career data came from. -->
+The data come from the public replication files of Lee et al. (2024) on figshare (doi:10.6084/m9.figshare.24746268). The authors combined auction records with artist career information in two tables, which we join on the case identifier that uniquely identifies each sale. Our extract has `r num(n_raw)` sales of works by `r num(n_artists)` living artists at `r num(n_houses)` auction houses, from `r fmt_date(sale_period[1])` to `r fmt_date(sale_period[2])`.
+
+**Cleaning.** We convert groups of dummy columns into single factors (house tier, sale country and continent, artist's country, gender, education, degree, elite school, elite award) and decode HTML characters in names. We set to missing the dimensions of the `r num(n_bad_size)` works with a side longer than `r MAX_SIDE_IN` inches, which are almost certainly unit errors, and artist ages that contradict the recorded birth year. We also derive the area, aspect ratio and age of each work, and flags for untitled works, multi-work lots and listed provenance. Rare factor levels are merged: we keep the 10 most common nationalities and countries of residence, merge materials codes used in under 1% of sales, combine sculpture with "Other", and merge any level with fewer than `r MIN_LEVEL_N` sales into "Other".
+
+**Response and predictors.** The response is the sale price in US dollars. We exclude the auction house's pre-sale estimates, because they are experts' forecasts of the response itself. The candidate predictors are:
+
+| Group | Variables |
+|---|---|
+| The sale | `sale_year`, `sale_month`, `house_tier` (1 = Christie's, Sotheby's, Phillips; 4 = lowest), `sale_country`, `sale_continent`, `is_hammer` (price excludes buyer's premium), `sold_in_home_country` |
+| The work | `genre`, `materials` (code), `height_in`, `width_in`, `area_sq_in`, `log_area`, `aspect_ratio`, `year_made`, `work_age`, `is_untitled`, `is_multiple_works`, `has_provenance`, `in_main_genre` |
+| The artist | `artist_nationality`, `artist_country`, `artist_age`, `artist_gender`, `artist_education`, `artist_degree`, `artist_elite_school`, `artist_elite_award`, `artist_has_bio`, `artist_rank` (lower = more prominent), `solo_shows`, `group_shows`, `biennials`, `private_collection_buys`, `museum_buys` |
+| Market history | `artist_sale_number` (position in the artist's auction history); mean and median price of the artist's previous 5 and previous 10 sales, in thousands of dollars |
+
+```{r}
+#| label: summary-stats
+summary_vars <- c(price_usd = "Sale price (USD)",
+                  area_sq_in = "Area (sq. in.)",
+                  work_age = "Age of work at sale (years)",
+                  artist_age = "Artist age at sale",
+                  artist_rank = "Artist rank",
+                  solo_shows = "Solo shows",
+                  museum_buys = "Museum acquisitions",
+                  median_price_last5_usd = "Median of previous 5 prices (USD)")
+
+summary_stats <- auctions_clean |>
+  select(all_of(names(summary_vars))) |>
+  pivot_longer(everything(), names_to = "variable") |>
+  group_by(variable) |>
+  summarise(n = sum(!is.na(value)), missing = sum(is.na(value)),
+            mean = mean(value, na.rm = TRUE), sd = sd(value, na.rm = TRUE),
+            min = min(value, na.rm = TRUE), median = median(value, na.rm = TRUE),
+            max = max(value, na.rm = TRUE)) |>
+  arrange(match(variable, names(summary_vars))) |>
+  mutate(variable = summary_vars[variable])
+
+price_median  <- median(auctions_clean$price_usd, na.rm = TRUE)
+price_mean    <- mean(auctions_clean$price_usd, na.rm = TRUE)
+share_over_1m <- mean(auctions_clean$price_usd > 1e6, na.rm = TRUE)
+tier_medians  <- auctions_clean |> group_by(house_tier) |>
+  summarise(median_price = median(price_usd, na.rm = TRUE))
+tier_monotone <- !is.unsorted(-tier_medians$median_price)
+cor_prev <- auctions_clean |>
+  filter(price_usd > 0, median_price_last5_usd > 0) |>
+  summarise(r = cor(log(price_usd), log(median_price_last5_usd))) |>
+  pull(r)
+
+p_tier <- ggplot(filter(auctions_clean, price_usd > 0), aes(house_tier, price_usd)) +
+  geom_boxplot(outlier.alpha = 0.2) + scale_y_log10(labels = dollar_short) +
+  labs(x = "House tier (1 = top)", y = "Price (log scale)")
+p_prev <- ggplot(filter(auctions_clean, price_usd > 0, median_price_last5_usd > 0),
+                 aes(median_price_last5_usd, price_usd)) +
+  geom_point(alpha = 0.08, size = 0.4) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE) +
+  scale_x_log10(labels = dollar_short) + scale_y_log10(labels = dollar_short) +
+  labs(x = "Artist's previous-5 median price", y = "Sale price")
+```
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Summary statistics for key numeric variables."
+summary_stats |>
+  kable(digits = 0, format.args = list(big.mark = ","),
+        col.names = c("Variable", "n", "Missing", "Mean", "SD", "Min", "Median", "Max"))
+```
+
+```{r}
+#| label: fig-eda
+#| fig-cap: "Price by auction house tier (left) and against the median of the artist's previous five prices (right), log scales."
+#| fig-height: 3
+gridExtra::grid.arrange(p_tier, p_prev, ncol = 2)
+```
+
+Prices are extremely right-skewed: the median sale is `r usd(price_median)` but the mean is `r usd(price_mean)`, and `r pct(share_over_1m)` of sales exceed \$1 million. `r if (tier_monotone) "Median prices fall steadily from tier 1 to tier 4 houses" else "Median prices differ across house tiers"` (`r usd(tier_medians$median_price[1])` at tier 1 and `r usd(tail(tier_medians$median_price, 1))` at tier 4; @fig-eda, left). Log price is `r if (abs(cor_prev) > 0.5) "strongly" else "moderately"` correlated with the log of the artist's recent median price ($r$ = `r rnd(cor_prev, 2)`; @fig-eda, right).
+
+# Statistical methodology
+
+## Missing data and data splits
+
+```{r}
+#| label: data-splits
+price_history_vars <- c("mean_price_last5_usd", "median_price_last5_usd",
+                        "mean_price_last10_usd", "median_price_last10_usd")
+
+model_base <- auctions_clean |>
+  dplyr::select(
+    -c(log_price, price_real_usd, log_price_real),              # other versions of the response
+    -c(estimate_low_usd, estimate_high_usd, log_estimate_mid),  # experts' guesses of the response
+    -c(row_id, auction_house, is_train)                         # ids; house_tier carries the house signal
+  ) |>
+  mutate(
+    artist_nationality = fct_lump_n(artist_nationality, 10),
+    artist_country = fct_lump_n(artist_country, 10),
+    materials = fct_lump_prop(materials, 0.01),
+    genre = fct_collapse(genre, Other = c("Other", "Sculpture")),
+    # change of scale only (LMR Sec. 7.2): previous prices in thousands of dollars
+    across(all_of(price_history_vars), \(v) v / 1000)
+  ) |>
+  rename_with(\(v) str_replace(v, "_usd$", "_k"), all_of(price_history_vars)) |>
+  filter(is.na(price_usd) | price_usd > 0)   # log and Box-Cox need price > 0
+
+n_model_base <- nrow(model_base)
+n_no_history <- sum(is.na(model_base$median_price_last5_k))
+
+model_df_raw <- model_base |>
+  drop_na() |>
+  mutate(across(where(is.factor), \(f) fct_lump_min(f, MIN_LEVEL_N, other_level = "Other"))) |>
+  droplevels()
+
+n_model <- nrow(model_df_raw)
+n_dropped_na <- n_model_base - n_model
+
+# model_df_raw is in sale-date order, so the last rows are the most recent sales
+n_forecast    <- ceiling(FORECAST_SHARE * n_model)
+forecast_rows <- seq(n_model - n_forecast + 1, n_model)
+dev_rows      <- seq_len(n_model - n_forecast)
+forecast_window <- range(model_df_raw$sale_date[forecast_rows])
+
+set.seed(SEED)
+train_rows <- sort(sample(dev_rows, floor(TRAIN_SHARE * length(dev_rows))))
+valid_rows <- setdiff(dev_rows, train_rows)
+
+model_artist <- model_df_raw$artist
+share_fc_artist_seen <- mean(model_artist[forecast_rows] %in% model_artist[dev_rows])
+
+model_df_raw <- model_df_raw |> dplyr::select(-sale_date, -artist)
+```
+
+Of the `r num(n_model_base)` sales, `r num(n_dropped_na)` (`r pct(n_dropped_na / n_model_base)`) are missing at least one predictor and are deleted. These include the `r num(n_no_history)` sales with no previous price for the artist, typically the artist's first sale at auction. Of the remaining `r num(n_model)` sales, we set aside the `r num(n_forecast)` most recent (`r pct(FORECAST_SHARE, 0)`, `r fmt_date(forecast_window[1])` to `r fmt_date(forecast_window[2])`) for forecasting and do not use them until Section 4.4. The rest are split at random into a **training set** (`r num(length(train_rows))` sales), used for every fit, diagnostic and selection step, and a **validation set** (`r num(length(valid_rows))` sales), used only to compare candidate models. The chosen model is then refit on both together for inference.
+
+## Initial OLS model and transformation of the response
+
+```{r}
+#| label: boxcox
+bc_df   <- model_df_raw[train_rows, ]
+ols_raw <- lm(price_usd ~ ., data = bc_df)
+bc <- MASS::boxcox(ols_raw, lambda = seq(-0.5, 1, 0.01), plotit = FALSE)
+lambda    <- bc$x[which.max(bc$y)]
+lambda_ci <- range(bc$x[bc$y > max(bc$y) - qchisq(0.95, 1) / 2])
+lambda_ci_has_0 <- lambda_ci[1] <= 0 && lambda_ci[2] >= 0
+ols_bc <- lm(price_bc ~ .,
+             data = bc_df |> mutate(price_bc = price_usd^lambda) |> dplyr::select(-price_usd))
+
+model_df <- model_df_raw |> mutate(log_price = log(price_usd)) |> dplyr::select(-price_usd)
+train_df    <- model_df[train_rows, ]
+valid_df    <- model_df[valid_rows, ]
+dev_df      <- model_df[dev_rows, ]
+forecast_df <- model_df[forecast_rows, ]
+forecast_price <- model_df_raw$price_usd[forecast_rows]
+
+ols_full <- lm(log_price ~ ., data = train_df)
+r2_raw <- r2(ols_raw); r2_bc <- r2(ols_bc); r2_full <- r2(ols_full)
+```
+
+An OLS fit of price on all candidate predictors has $R^2$ = `r rnd(r2_raw)`, and its residuals inherit the skew of price. The Box–Cox profile likelihood is maximized at $\hat\lambda$ = `r rnd(lambda, 2)` (95% CI [`r rnd(lambda_ci[1], 2)`, `r rnd(lambda_ci[2], 2)`]). `r if (lambda_ci_has_0) "The interval contains 0, supporting a log transformation." else "The interval does not contain 0, but the optimum is close to it."` We use $\log(\text{price})$ because its coefficients are interpretable as percentage changes; $R^2$ is `r rnd(r2_bc)` with $y^{\hat\lambda}$ and `r rnd(r2_full)` with log price.
+
+## Collinearity
+
+```{r}
+#| label: collinearity
+n_na_coef_full <- sum(is.na(coef(ols_full)))
+
+# 1. Exact collinearity: drop one non-identifiable term at a time (LMR Sec. 2.10)
+aliased_terms <- function(fit) {
+  X <- model.matrix(fit)
+  na_cols <- names(coef(fit))[is.na(coef(fit))]
+  unique(term_labels(fit)[attr(X, "assign")[match(na_cols, colnames(X))]])
+}
+alias_drop <- character()
+ols_noalias <- ols_full
+repeat {
+  a <- aliased_terms(ols_noalias)
+  if (length(a) == 0) break
+  alias_drop <- c(alias_drop, a[1])
+  ols_noalias <- drop_terms(ols_noalias, a[1])
+}
+
+# 2. VIF = 1 / (1 - R_j^2) for each column of the model matrix (LMR Sec. 7.3)
+col_vif <- function(fit) {
+  X <- model.matrix(fit)
+  term <- c("(Intercept)", term_labels(fit))[attr(X, "assign") + 1]
+  X <- X[, -1, drop = FALSE]; term <- term[-1]
+  keep <- apply(X, 2, var) > 0
+  tibble(column = colnames(X)[keep], term = term[keep],
+         vif = diag(solve(cor(X[, keep]))))
+}
+vif_table <- col_vif(ols_noalias) |> arrange(desc(vif))
+n_vif_over <- sum(vif_table$vif > VIF_CUTOFF)
+
+vif_drop <- character()
+ols_base <- ols_noalias
+repeat {
+  v <- col_vif(ols_base)
+  if (max(v$vif) <= VIF_CUTOFF) break
+  worst <- v$term[which.max(v$vif)]
+  vif_drop <- c(vif_drop, worst)
+  ols_base <- drop_terms(ols_base, worst)
+}
+vif_after_max <- max(col_vif(ols_base)$vif)
+r2_base <- r2(ols_base)
+n_terms_base <- length(term_labels(ols_base))
+```
+
+In the full model, `r n_na_coef_full` coefficients are not identifiable, because some predictors are exact linear combinations of others. We remove those terms one at a time: `r if (length(alias_drop)) listing(alias_drop) else "none"`. Among the remaining columns, `r n_vif_over` have a variance inflation factor above `r VIF_CUTOFF` (@tbl-vif). We repeatedly remove the term with the largest VIF until all are below `r VIF_CUTOFF`, which removes `r if (length(vif_drop)) listing(vif_drop) else "nothing"` (largest remaining VIF `r rnd(vif_after_max, 1)`). This leaves `r n_terms_base` terms, and the training $R^2$ changes only from `r rnd(r2_full)` to `r rnd(r2_base)`.
+
+```{r}
+#| label: tbl-vif
+#| tbl-cap: "Largest variance inflation factors before screening, by model-matrix column."
+vif_table |> slice_head(n = 6) |> dplyr::select(column, vif) |>
+  kable(digits = 1, col.names = c("Column", "VIF"))
+```
+
+## Diagnostics
+
+```{r}
+#| label: diagnostics
+n_train <- nobs(ols_base)
+p_base  <- length(coef(ols_base))
+diag_df <- tibble(fitted = fitted(ols_base), resid = resid(ols_base),
+                  rstud = rstudent(ols_base), lev = hatvalues(ols_base),
+                  cook = cooks.distance(ols_base))
+
+# Constant variance: regress sqrt|residual| on fitted values (LMR Sec. 6.1.1)
+cv_fit   <- lm(sqrt(abs(resid)) ~ fitted, data = diag_df)
+cv_slope <- coef(summary(cv_fit))["fitted", ]
+cv_reject <- cv_slope["Pr(>|t|)"] < 0.05
+
+# Normality: Shapiro-Wilk (R allows at most 5,000 observations, so use a random sample)
+set.seed(SEED)
+sw <- shapiro.test(sample(diag_df$resid, min(5000, n_train)))
+
+# Leverage, outliers, influence (LMR Sec. 6.2)
+lev_cut  <- 2 * p_base / n_train
+bonf_cut <- qt(1 - 0.05 / (2 * n_train), n_train - p_base - 1)
+n_high_lev <- sum(diag_df$lev > lev_cut)
+n_outlier  <- sum(abs(diag_df$rstud) > bonf_cut)
+top_cook   <- order(diag_df$cook, decreasing = TRUE)[1:N_INFLUENTIAL]
+
+ols_no_infl <- lm(formula(ols_base), data = train_df[-top_cook, ])
+se_base <- summary(ols_base)$coefficients[, "Std. Error"]
+common  <- intersect(names(se_base), names(na.omit(coef(ols_no_infl))))
+infl_shift <- abs(coef(ols_no_infl)[common] - coef(ols_base)[common]) / se_base[common]
+infl_max_shift <- max(infl_shift)
+infl_max_term  <- names(which.max(infl_shift))
+
+p_resid <- ggplot(diag_df, aes(fitted, resid)) +
+  geom_point(alpha = 0.1, size = 0.4) + geom_hline(yintercept = 0, colour = "blue3") +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE, colour = "red3",
+              data = slice_sample(diag_df, n = min(5000, nrow(diag_df)))) +
+  labs(x = "Fitted log price", y = "Residual")
+p_qq <- ggplot(diag_df, aes(sample = resid)) + stat_qq(alpha = 0.2, size = 0.4) +
+  stat_qq_line(colour = "blue3") + labs(x = "Normal quantile", y = "Residual")
+p_lev <- ggplot(diag_df, aes(lev, rstud)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  geom_vline(xintercept = lev_cut, linetype = 2) +
+  geom_hline(yintercept = c(-1, 1) * bonf_cut, linetype = 2) +
+  labs(x = "Leverage (hat value)", y = "Studentized residual")
+p_cook <- tibble(cook = sort(diag_df$cook),
+                 q = qnorm((n_train + seq_len(n_train)) / (2 * n_train + 1))) |>
+  ggplot(aes(q, cook)) + geom_point(size = 0.5) +
+  labs(x = "Half-normal quantile", y = "Cook's distance")
+```
+
+```{r}
+#| label: fig-diag
+#| fig-cap: "Diagnostics for the screened OLS model: residuals vs. fitted values with a loess smooth (top left), normal QQ plot (top right), studentized residuals vs. leverage, with dashed lines at 2p/n and the Bonferroni critical values (bottom left), and a half-normal plot of Cook's distances (bottom right)."
+#| fig-width: 6.5
+#| fig-height: 5
+gridExtra::grid.arrange(p_resid, p_qq, p_lev, p_cook, ncol = 2)
+```
+
+<!-- TODO: after rendering, describe what the loess curve in the left panel shows. -->
+**Constant variance.** Regressing $\sqrt{|\hat\varepsilon|}$ on the fitted values gives slope `r rnd(cv_slope["Estimate"], 4)` ($p$ `r pval(cv_slope["Pr(>|t|)"])`), `r if (cv_reject) "so the spread of the residuals changes with the fitted value" else "so there is no clear trend in the spread of the residuals"`.
+
+**Normality.** `r if (sw$p.value < 0.05) "The QQ plot and a Shapiro-Wilk test on a random sample of 5,000 residuals both indicate departures from normality" else "The QQ plot and a Shapiro-Wilk test on a random sample of 5,000 residuals show no clear departure from normality"` ($W$ = `r rnd(sw$statistic, 3)`, $p$ `r pval(sw$p.value)`). With this many observations the coefficient estimates are still approximately normal, but prediction intervals may have the wrong coverage, which we check in Section 4.4.
+
+**Unusual observations.** `r num(n_high_lev)` sales have leverage above $2p/n$ = `r rnd(lev_cut, 4)`, and `r num(n_outlier)` have a studentized residual beyond the Bonferroni critical value of ±`r rnd(bonf_cut, 2)` (@fig-diag, bottom left). When we refit without the `r N_INFLUENTIAL` sales with the largest Cook's distances, the largest change in any coefficient is `r rnd(infl_max_shift, 2)` standard errors (for `r paste0("\x60", infl_max_term, "\x60")`), `r if (infl_max_shift < 2) "so no small group of sales drives the fit and we keep all observations" else "so we report results with all observations but note this sensitivity"`.
+
+**Remedial measures.** The log transformation of the response and the removal of collinear predictors are our remedial measures. We do not use weighted least squares, because the residual plot does not suggest a known form for the variance.
+
+## Model selection
+
+```{r}
+#| label: model-selection
+y_valid <- valid_df$log_price
+valid_metrics <- function(pred) metrics(pred, y_valid)
+
+# Forward selection with F-tests (LMR Sec. 10.2)
+fwd_fit <- lm(log_price ~ 1, data = train_df)
+fwd_steps <- character()
+repeat {
+  a <- add1(fwd_fit, scope = formula(ols_base), test = "F")[-1, , drop = FALSE]
+  if (nrow(a) == 0 || all(is.na(a$`F value`))) break
+  best_term <- rownames(a)[which.max(a$`F value`)]
+  new_fit <- update(fwd_fit, paste(". ~ . +", best_term))
+  if (anova(fwd_fit, new_fit)$`Pr(>F)`[2] > ALPHA_ENTER) break
+  fwd_fit <- new_fit
+  fwd_steps <- c(fwd_steps, best_term)
+}
+
+# Stepwise AIC and BIC (LMR Sec. 10.3)
+aic_fit <- step(ols_base, direction = "both", trace = 0)
+bic_fit <- step(ols_base, direction = "both", k = log(n_train), trace = 0)
+
+# Ridge (lm.ridge, lambda by GCV) and lasso (penalty by 10-fold CV) (LMR Ch. 11)
+x_all <- model.matrix(log_price ~ ., data = model_df)[, -1]
+x_all <- x_all[, apply(x_all[train_rows, ], 2, var) > 0]
+x_train <- x_all[train_rows, ]; y_train <- model_df$log_price[train_rows]
+x_valid <- x_all[valid_rows, ]
+
+ridge_fit <- MASS::lm.ridge(y_train ~ x_train, lambda = 10^seq(-3, 4, length.out = 100))
+ridge_best <- which.min(ridge_fit$GCV)
+ridge_lambda <- ridge_fit$lambda[ridge_best]
+ridge_pred <- as.numeric(cbind(1, x_valid) %*% coef(ridge_fit)[ridge_best, ])
+
+set.seed(SEED)
+lasso_fit <- cv.glmnet(x_train, y_train, alpha = 1, nfolds = 10)
+lasso_n_kept <- sum(as.numeric(coef(lasso_fit, s = "lambda.min"))[-1] != 0)
+lasso_pred <- as.numeric(predict(lasso_fit, newx = x_valid, s = "lambda.min"))
+
+# Random forest benchmark, mtry tuned by out-of-bag error (ELM Sec. 16.3)
+p_rf <- ncol(train_df) - 1
+rf_oob <- function(mtry) {
+  ranger(log_price ~ ., data = train_df, num.trees = 300, mtry = mtry, seed = 1)$prediction.error
+}
+rf_tuning <- tibble(mtry = unique(c(floor(sqrt(p_rf)), floor(p_rf / 3), floor(p_rf / 2)))) |>
+  mutate(oob_mse = map_dbl(mtry, rf_oob))
+best_mtry <- rf_tuning$mtry[which.min(rf_tuning$oob_mse)]
+rf_fit <- ranger(log_price ~ ., data = train_df, num.trees = 500, mtry = best_mtry,
+                 importance = "permutation", seed = 1)
+rf_pred <- predict(rf_fit, valid_df)$predictions
+rf_top <- names(sort(rf_fit$variable.importance, decreasing = TRUE))[1:3]
+```
+
+All candidate models are fit on the training set:
+
+* **Forward selection** adds, at each step, the term with the largest $F$-statistic, and stops when the nested $F$-test for the next term has $p > `r ALPHA_ENTER`$. Terms entered, in order: `r listing(fwd_steps)`.
+* **Stepwise AIC** and **stepwise BIC**, starting from the screened model.
+* **Ridge regression**, with $\lambda$ = `r signif(ridge_lambda, 3)` chosen by generalized cross-validation, and **lasso**, with the penalty chosen by 10-fold cross-validation, which keeps `r lasso_n_kept` of `r ncol(x_train)` columns.
+* A **random forest** as a nonlinear benchmark, with `mtry` = `r best_mtry` chosen by out-of-bag error.
+
+The final model must be an OLS model, so that we can test hypotheses and build intervals from it. We choose the OLS candidate with the fewest coefficients whose validation RMSE is within `r pct(RMSE_TOL, 0)` of the best OLS candidate's.
+
+# Empirical results
+
+## Model comparison
+
+```{r}
+#| label: model-comparison
+lm_candidates <- list("Screened full OLS" = ols_base,
+                      "Forward selection (F-tests)" = fwd_fit,
+                      "Stepwise AIC" = aic_fit,
+                      "Stepwise BIC" = bic_fit)
+lm_results <- imap_dfr(lm_candidates, \(fit, name)
+  valid_metrics(predict(fit, valid_df)) |>
+    mutate(model = name, linear = TRUE, coefficients = length(coef(fit)) - 1,
+           AIC = AIC(fit), BIC = BIC(fit)))
+
+model_results <- bind_rows(
+  lm_results,
+  valid_metrics(lasso_pred) |> mutate(model = "Lasso", linear = TRUE, coefficients = lasso_n_kept),
+  valid_metrics(ridge_pred) |> mutate(model = "Ridge", linear = TRUE, coefficients = ncol(x_train)),
+  valid_metrics(rf_pred)    |> mutate(model = "Random forest", linear = FALSE, coefficients = NA)
+) |>
+  arrange(rmse)
+
+best_linear <- model_results |> filter(linear) |> slice(1)
+rf_row <- filter(model_results, model == "Random forest")
+
+best_ols_rmse <- min(lm_results$rmse)
+final_name <- lm_results |>
+  filter(rmse <= (1 + RMSE_TOL) * best_ols_rmse) |>
+  slice_min(coefficients, n = 1, with_ties = FALSE) |>
+  pull(model)
+final_valid <- filter(lm_results, model == final_name)
+```
+
+```{r}
+#| label: tbl-compare
+#| tbl-cap: "Validation-set performance on the log-price scale. AIC and BIC are computed on the training set for the OLS models."
+model_results |>
+  dplyr::select(model, coefficients, rmse, r2, AIC, BIC) |>
+  kable(digits = c(0, 0, 3, 3, 0, 0), format.args = list(big.mark = ","),
+        col.names = c("Model", "Coefficients", "RMSE", "$R^2$", "AIC", "BIC"))
+```
+
+The validation $R^2$ ranges from `r rnd(min(model_results$r2))` to `r rnd(max(model_results$r2))` across models. By our rule we choose **`r final_name`**, with `r final_valid$coefficients` coefficients and validation $R^2$ = `r rnd(final_valid$r2)`. The random forest `r if (rf_row$rmse < best_linear$rmse) paste0("beats the best linear model by ", rnd(best_linear$rmse - rf_row$rmse), " in RMSE, suggesting some nonlinearity or interactions") else "does not beat the best linear model, so we lose little by using an interpretable linear model"`. Its most important variables are `r listing(rf_top)`.
+
+## The final model
+
+```{r}
+#| label: final-model
+final_fit <- lm(formula(lm_candidates[[final_name]]), data = dev_df)
+stopifnot(!anyNA(coef(final_fit)))
+final_terms <- term_labels(final_fit)
+n_dev <- nobs(final_fit)
+r2_final <- r2(final_fit); adj_r2_final <- summary(final_fit)$adj.r.squared
+overall_F <- summary(final_fit)$fstatistic
+
+ct <- summary(final_fit)$coefficients
+ci <- confint(final_fit, level = 0.95)
+coef_table <- tibble(term = rownames(ct), estimate = ct[, 1], se = ct[, 2],
+                     t = ct[, 3], p = ct[, 4], lo = ci[, 1], hi = ci[, 2])
+n_coef_final <- nrow(coef_table) - 1
+n_sig_final  <- sum(coef_table$p[-1] < 0.05)
+
+describe_effect <- function(term, b, lo, hi) {
+  pct_chg <- \(v, k) sprintf("%+.1f%%", 100 * (exp(k * v) - 1))
+  factors <- names(dev_df)[map_lgl(dev_df, is.factor)]
+  fac <- factors[str_starts(term, factors)]
+  k <- 1
+  if (term %in% names(dev_df) && str_starts(term, "log_")) {
+    k <- log(1.1); what <- sprintf("A 10%% increase in `%s`", str_remove(term, "^log_"))
+  } else if (term %in% names(dev_df) && str_ends(term, "_k")) {
+    what <- sprintf("A \\$1,000 increase in `%s`", term)
+  } else if (term %in% names(dev_df) && all(dev_df[[term]] %in% c(0, 1))) {
+    what <- sprintf("`%s` = 1 (vs. 0)", term)
+  } else if (term %in% names(dev_df)) {
+    what <- sprintf("A one-unit increase in `%s`", term)
+  } else if (length(fac) > 0) {
+    fac <- fac[which.max(nchar(fac))]
+    what <- sprintf("`%s` = %s (vs. %s)", fac, str_remove(term, fixed(fac)), levels(dev_df[[fac]])[1])
+  } else {
+    what <- sprintf("`%s`", term)
+  }
+  sprintf("%s is associated with a %s change in the typical price (95%% CI %s to %s).",
+          what, pct_chg(b, k), pct_chg(lo, k), pct_chg(hi, k))
+}
+top_effects <- coef_table |> filter(term != "(Intercept)") |>
+  slice_max(abs(t), n = 5) |>
+  mutate(sentence = pmap_chr(list(term, estimate, lo, hi), describe_effect))
+```
+
+Refit on the training and validation sets ($n$ = `r num(n_dev)`), the `r final_name` model explains `r pct(r2_final)` of the variance in log price (adjusted $R^2$ = `r rnd(adj_r2_final)`). The overall $F$-test is decisive ($F$ = `r rnd(overall_F[1], 1)` on `r overall_F[2]` and `r num(overall_F[3])` df, $p$ `r pval(pf(overall_F[1], overall_F[2], overall_F[3], lower.tail = FALSE))`), and `r n_sig_final` of the `r n_coef_final` coefficients are significant at the 5% level.
+
+```{r}
+#| label: tbl-coef
+#| tbl-cap: "Final model coefficients (training + validation data). 'Effect' is the % change in the typical price for a one-unit change in the predictor, or for a 10% increase in log-scale predictors (marked *)."
+coef_table |>
+  mutate(is_log = term %in% names(dev_df) & str_starts(term, "log_"),
+         k = ifelse(is_log, log(1.1), 1)) |>
+  transmute(Term = term, Estimate = estimate, SE = se,
+            `p-value` = ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)),
+            `95% CI` = sprintf("[%.3f, %.3f]", lo, hi),
+            Effect = ifelse(term == "(Intercept)", "",
+                            paste0(sprintf("%+.1f%%", 100 * (exp(k * estimate) - 1)),
+                                   ifelse(is_log, " *", "")))) |>
+  kable(digits = 3)
+```
+
+Because the response is log price, each coefficient is a percentage change in the typical (median) price, holding the other predictors fixed. The five coefficients with the largest $t$-statistics are:
+
+```{r}
+#| results: asis
+cat(paste0("* ", top_effects$sentence, "\n"), sep = "")
+```
+
+These are associations in observational data, not causal effects. For example, the house-tier coefficients combine any premium the house adds with the house's choice of which works to sell.
+
+## Hypothesis tests
+
+```{r}
+#| label: hypothesis-tests
+drop1_tab <- drop1(final_fit, test = "F") |>
+  as_tibble(rownames = "term") |>
+  filter(term != "<none>") |>
+  arrange(desc(`F value`))
+top_terms_F <- head(drop1_tab$term, 3)
+
+# Nested F-test for each block: final model with vs. without the block
+block_test <- function(block, base_terms, data) {
+  block <- intersect(block, term_labels(ols_base))   # terms that survived the collinearity screen
+  if (length(block) == 0) {
+    return(tibble(terms = "(removed for collinearity)", in_final = NA, df = NA_real_,
+                  res_df = NA_real_, F = NA_real_, p = NA_real_))
+  }
+  full_terms <- union(base_terms, block)
+  reduced_terms <- setdiff(full_terms, block)
+  full <- lm(reformulate(full_terms, "log_price"), data = data)
+  reduced <- lm(reformulate(if (length(reduced_terms)) reduced_terms else "1", "log_price"),
+                data = data)
+  a <- anova(reduced, full)
+  tibble(terms = paste(block, collapse = ", "), in_final = all(block %in% base_terms),
+         df = a$Df[2], res_df = a$Res.Df[2], F = a$F[2], p = a$`Pr(>F)`[2])
+}
+hyp_blocks <- list(
+  "Auction house tier" = "house_tier",
+  "Location of sale" = c("sale_country", "sale_continent"),
+  "Artist's previous prices" = str_replace(price_history_vars, "_usd$", "_k"),
+  "Artist career and education" = c("artist_rank", "solo_shows", "group_shows", "biennials",
+                                    "private_collection_buys", "museum_buys",
+                                    "artist_education", "artist_degree",
+                                    "artist_elite_school", "artist_elite_award", "artist_has_bio")
+)
+hyp_tests <- imap_dfr(hyp_blocks, \(b, name) block_test(b, final_terms, dev_df) |>
+                        mutate(block = name))
+hyp <- split(hyp_tests, hyp_tests$block) |> map(as.list)
+
+hyp_sig <- function(name) !is.na(hyp[[name]]$p) && hyp[[name]]$p < 0.05
+hyp_result <- function(name) {
+  h <- hyp[[name]]
+  if (is.na(h$p)) return("not testable: its terms were removed in the collinearity screen")
+  sprintf("$F$ = %s on %d and %s df, $p$ %s", rnd(h$F, 1), as.integer(h$df), num(h$res_df),
+          pval(h$p))
+}
+```
+
+```{r}
+#| label: tbl-hyp
+#| tbl-cap: "Nested F-tests for each hypothesis: the final model with and without each block of terms (blocks not in the final model are tested by adding them)."
+hyp_tests |>
+  transmute(Block = block, `In final model` = ifelse(in_final, "yes", "no"), df, F,
+            p = ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))) |>
+  kable(digits = 1, format.args = list(big.mark = ","))
+```
+
+**H1 (the artist).** The artist's previous prices `r if (hyp_sig("Artist's previous prices")) "significantly predict" else "do not significantly predict"` the sale price (`r hyp_result("Artist's previous prices")`). Given the rest of the final model, the career and education variables `r if (hyp_sig("Artist career and education")) "add significant information" else "add no significant information"` (`r hyp_result("Artist career and education")`).
+
+**H2 (the auction house).** House tier `r is_are(hyp_sig("Auction house tier"))` significant (`r hyp_result("Auction house tier")`).
+
+**H3 (the location).** The country and continent of sale `r is_are(hyp_sig("Location of sale"), plural = TRUE)` significant (`r hyp_result("Location of sale")`).
+
+With `r num(n_dev)` observations even small effects are significant, so we judge importance by the effect sizes in @tbl-coef as well. @tbl-drop1 gives the $F$-test for dropping each term from the final model.
+
+```{r}
+#| label: tbl-drop1
+#| tbl-cap: "F-test for dropping each term from the final model."
+drop1_tab |>
+  transmute(Term = term, df = Df, F = `F value`,
+            p = ifelse(`Pr(>F)` < 0.001, "<0.001", sprintf("%.3f", `Pr(>F)`))) |>
+  kable(digits = 1, format.args = list(big.mark = ","))
+```
+
+## Forecasting the most recent sales
+
+```{r}
+#| label: forecast
+fc_pi <- predict(final_fit, forecast_df, interval = "prediction", level = 0.95)
+fc_ci <- predict(final_fit, forecast_df, interval = "confidence", level = 0.95)
+forecast_results <- tibble(actual_log = forecast_df$log_price, actual = forecast_price,
+                           fit = fc_pi[, "fit"], lwr = fc_pi[, "lwr"], upr = fc_pi[, "upr"],
+                           ci_lwr = fc_ci[, "lwr"], ci_upr = fc_ci[, "upr"]) |>
+  mutate(pred = exp(fit), pi_lo = exp(lwr), pi_hi = exp(upr),
+         covered = actual_log >= lwr & actual_log <= upr)
+
+fc_metrics  <- metrics(forecast_results$fit, forecast_results$actual_log)
+fc_coverage <- mean(forecast_results$covered)
+example <- forecast_results |> arrange(fit) |> slice(ceiling(n() / 2))
+
+naive_metrics <- metrics(log(1000 * forecast_df$median_price_last5_k), forecast_df$log_price)
+rf_dev <- ranger(log_price ~ ., data = dev_df, num.trees = 500, mtry = best_mtry, seed = 1)
+rf_fc_metrics <- metrics(predict(rf_dev, forecast_df)$predictions, forecast_df$log_price)
+forecast_table <- bind_rows(
+  fc_metrics    |> mutate(model = paste("Final model:", final_name)),
+  rf_fc_metrics |> mutate(model = "Random forest"),
+) |> dplyr::select(model, rmse, r2)
+
+p_forecast <- ggplot(forecast_results, aes(pred, actual, colour = covered)) +
+  geom_errorbarh(aes(xmin = pi_lo, xmax = pi_hi), alpha = 0.15, height = 0) +
+  geom_point(size = 0.7, alpha = 0.6) +
+  geom_abline(linetype = 2) +
+  scale_x_log10(labels = dollar_short) + scale_y_log10(labels = dollar_short) +
+  scale_colour_manual(values = c(`TRUE` = "grey30", `FALSE` = "red3"),
+                      labels = c(`TRUE` = "Inside 95% PI", `FALSE` = "Outside 95% PI"), name = NULL) +
+  labs(x = "Predicted price, with 95% prediction interval", y = "Actual price")
+```
+
+```{r}
+#| label: tbl-forecast
+#| tbl-cap: "Performance on the forecast set (log-price scale)."
+forecast_table |> kable(digits = 3, col.names = c("Model", "RMSE", "$R^2$"))
+```
+
+On the `r num(n_forecast)` held-out sales, the final model has $R^2$ = `r rnd(fc_metrics$r2)` (RMSE `r rnd(fc_metrics$rmse)`), compared with `r rnd(final_valid$r2)` on the validation set. `r pct(fc_coverage)` of actual prices fall inside their 95% prediction intervals`r if (abs(fc_coverage - 0.95) <= 0.02) ", close to the nominal level" else if (fc_coverage < 0.95) ", below the nominal level, consistent with the non-normal residuals" else ", above the nominal level"` (@fig-forecast). For the forecast sale with the median predicted price, the model predicts `r usd(example$pred)`. The 95% confidence interval for the typical price of such works is `r usd(exp(example$ci_lwr))` to `r usd(exp(example$ci_upr))`, but the 95% prediction interval for this one sale is much wider, `r usd(example$pi_lo)` to `r usd(example$pi_hi)`. It actually sold for `r usd(example$actual)`.
+
+```{r}
+#| label: fig-forecast
+#| fig-cap: "Forecast set: actual vs. predicted price (log scales) with 95% prediction intervals."
+#| fig-height: 3.4
+p_forecast
+```
+
+# Limitations and conclusion
+
+**Limitations.** The data are observational, so every coefficient is an association: top houses select which works to sell, and successful artists differ in many unmeasured ways. Sales are not independent: the median artist has `r median(sales_per_artist)` sales in the data, and `r pct(share_fc_artist_seen)` of forecast sales are by artists already seen in the fitting data, so standard errors are too small and the forecast accuracy is optimistic for new artists. Deleting sales without a price history drops `r num(n_no_history)` sales, mostly first appearances at auction, so the model describes artists with an auction record. The genre and materials codes are undocumented, and the data end in `r year(sale_period[2])`.
+
+**Future work.** A mixed model with an artist random effect would model the dependence between an artist's sales directly. Adding the image and social features of Lee et al. (2024) would show whether the gap to their results comes from the predictors or from the model's form.
+
+**Conclusion.** A log-linear model with `r n_coef_final` coefficients explains `r pct(r2_final)` of the variation in auction prices and forecasts later sales with $R^2$ = `r rnd(fc_metrics$r2)`. `r if (rf_row$rmse >= best_linear$rmse) "A random forest does no better, so most of the structure is captured by an interpretable model." else if (rf_row$rmse > 0.95 * best_linear$rmse) "A random forest does only slightly better, so most of the structure is captured by an interpretable model." else "A random forest predicts substantially better, so part of the structure is nonlinear or involves interactions that the linear model does not capture."` The most important predictor is `r paste0("\x60", top_terms_F[1], "\x60")`. The artist's price history `r if (hyp_sig("Artist's previous prices")) "supports" else "does not support"` our first hypothesis, house tier `r if (hyp_sig("Auction house tier")) "supports" else "does not support"` our second, and the location of sale `r if (hyp_sig("Location of sale")) "supports" else "does not support"` our third.
+
+```{r}
+#| label: abstract-text
+abstract_text <- paste0(
+  "We ask which characteristics of a contemporary artwork, its artist and its sale predict ",
+  "its auction price. Using ", num(n_clean), " sales of works by ", num(n_artists),
+  " living artists between ", year(sale_period[1]), " and ", year(sale_period[2]),
+  " (Lee et al., 2024), we model log price with multiple linear regression. After removing ",
+  "collinear predictors, checking diagnostics, and comparing forward selection, stepwise AIC ",
+  "and BIC, ridge, lasso and a random forest on a validation set, we select the ", final_name,
+  " model, with ", n_coef_final, " coefficients. Its strongest predictors are ",
+  listing(top_terms_F), ", and it explains ", pct(r2_final), " of the variance in log price. ",
+  "On the most recent ", pct(FORECAST_SHARE, 0), " of sales, held out for forecasting, it ",
+  "reaches $R^2$ = ", rnd(fc_metrics$r2), ", and ", pct(fc_coverage), " of actual prices fall ",
+  "inside their 95% prediction intervals. Auction house tier ",
+  is_are(hyp_sig("Auction house tier")), " a significant predictor, the artist's price history ",
+  is_are(hyp_sig("Artist's previous prices")), " significant, and the location of the sale ",
+  is_are(hyp_sig("Location of sale")), " significant."
+)
+```
+
+# References {.unnumbered}
+
+
+Lee, K., Park, J., Goree, S., & Crandall, D. (2024). Social signals predict contemporary art prices better than visual features, particularly in emerging markets. *Scientific Reports*. Data: <https://doi.org/10.6084/m9.figshare.24746268>.
