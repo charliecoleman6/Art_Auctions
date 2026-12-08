@@ -461,7 +461,7 @@ p_cook <- tibble(cook = sort(diag_df$cook),
 
 ```{r}
 #| label: fig-diag
-#| fig-cap: "Diagnostics for the screened OLS model: residuals vs. fitted values with a loess smooth (top left), normal QQ plot (top right), studentized residuals vs. leverage, with dashed lines at 2p/n and the Bonferroni critical values (bottom left), and a half-normal plot of Cook's distances (bottom right)."
+#| fig-cap: "Diagnostics for the reduced OLS model: residuals vs. fitted values with a loess smooth (top left), normal QQ plot (top right), studentized residuals vs. leverage, with dashed lines at 2p/n and the Bonferroni critical values (bottom left), and a half-normal plot of Cook's distances (bottom right)."
 #| fig-width: 6.5
 #| fig-height: 5
 gridExtra::grid.arrange(p_resid, p_qq, p_lev, p_cook, ncol = 2)
@@ -533,7 +533,7 @@ rf_top <- names(sort(rf_fit$variable.importance, decreasing = TRUE))[1:3]
 All candidate models are fit on the training set:
 
 * **Forward selection** adds, at each step, the term with the largest $F$-statistic, and stops when the nested $F$-test for the next term has $p > `r ALPHA_ENTER`$. Terms entered, in order: `r listing(fwd_steps)`.
-* **Stepwise AIC** and **stepwise BIC**, starting from the screened model.
+* **Stepwise AIC** and **stepwise BIC**, starting from the reduced model.
 * **Ridge regression**, with $\lambda$ = `r signif(ridge_lambda, 3)` chosen by generalized cross-validation, and **lasso**, with the penalty chosen by 10-fold cross-validation, which keeps `r lasso_n_kept` of `r ncol(x_train)` columns.
 * A **random forest** as a nonlinear benchmark, with `mtry` = `r best_mtry` chosen by out-of-bag error.
 
@@ -545,7 +545,7 @@ The final model must be an OLS model, so that we can test hypotheses and build i
 
 ```{r}
 #| label: model-comparison
-lm_candidates <- list("Screened full OLS" = ols_base,
+lm_candidates <- list("Reduced full OLS" = ols_base,
                       "Forward selection (F-tests)" = fwd_fit,
                       "Stepwise AIC" = aic_fit,
                       "Stepwise BIC" = bic_fit)
@@ -643,6 +643,7 @@ coef_table |>
             Effect = ifelse(term == "(Intercept)", "",
                             paste0(sprintf("%+.1f%%", 100 * (exp(k * estimate) - 1)),
                                    ifelse(is_log, " *", "")))) |>
+                                    arrange(desc(abs(Estimate))) |>
   kable(digits = 3)
 ```
 
